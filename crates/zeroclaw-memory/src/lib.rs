@@ -6,6 +6,19 @@ pub const MEMORY_CONTEXT_OPEN: &str = "[Memory context]";
 /// Closing delimiter for recalled memory injected into provider context.
 pub const MEMORY_CONTEXT_CLOSE: &str = "[/Memory context]";
 
+/// Opening marker of the conversation transcript the heartbeat assembles as
+/// context for a proactive message.
+///
+/// Exported so the producer (`daemon::load_heartbeat_session_context`) and the
+/// autosave filter below share one definition instead of two string literals
+/// that can drift apart. They did drift: the block was written without a
+/// matching filter entry, so a persona agent's own transcript — every emoji,
+/// every regional tic — was autosaved as a memory and recalled later as
+/// something the character had supposedly said. Voice defects then compounded
+/// turn over turn, and no edit to the character sheet could win, because a
+/// demonstration outranks an instruction.
+pub const HEARTBEAT_HISTORY_OPEN: &str = "[Recent conversation history";
+
 pub mod agent_scoped;
 pub mod agent_scoped_markdown;
 pub mod audit;
@@ -236,6 +249,7 @@ pub fn should_skip_autosave_content(content: &str) -> bool {
         || lowered.starts_with("[heartbeat task")
         || lowered.starts_with("[distilled_")
         || starts_with_ignore_ascii_case(normalized, MEMORY_CONTEXT_OPEN)
+        || starts_with_ignore_ascii_case(normalized, HEARTBEAT_HISTORY_OPEN)
         || lowered.contains("distilled_index_sig:")
 }
 
@@ -1722,6 +1736,39 @@ mod tests {
         )));
         assert!(!should_skip_autosave_content(
             "User prefers concise answers."
+        ));
+    }
+
+    #[test]
+    fn autosave_filter_drops_the_heartbeat_transcript_block() {
+        // The heartbeat assembles the recent conversation into a context block
+        // and feeds it to the agent as a user turn. Autosave then treated that
+        // block as something worth remembering, so the agent's own prior
+        // messages came back later as recalled "memories" — the model reading
+        // its own past output as established character.
+        //
+        // For a persona agent this is corrosive rather than merely redundant:
+        // the transcript carries every emoji and every regional tic verbatim,
+        // and recall re-teaches them. Observed on a live agent whose character
+        // sheet forbade both: after the sheet was corrected, the regional tic
+        // went UP (12% → 31% of messages), because the correction was an
+        // instruction while the recalled transcript was a demonstration.
+        //
+        // Built from the exported constant, not a copied literal — a test that
+        // pastes the string would keep passing after the producer changed.
+        let block = format!(
+            "{HEARTBEAT_HISTORY_OPEN} — use this for context when composing your message] \
+             (last message ~2h 38m ago)\nUser: hola\nYou: qué onda, nena 🚬\n"
+        );
+        assert!(
+            should_skip_autosave_content(&block),
+            "the heartbeat transcript must never be autosaved as a memory"
+        );
+
+        // The guard keys on the marker, not on the conversation inside it: an
+        // ordinary message that merely mentions a conversation is still saved.
+        assert!(!should_skip_autosave_content(
+            "Recent conversation history is something she asked me about."
         ));
     }
 

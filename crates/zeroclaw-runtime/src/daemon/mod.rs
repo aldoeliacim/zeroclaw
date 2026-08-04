@@ -1653,41 +1653,23 @@ async fn run_heartbeat_worker(config: Config) -> Result<()> {
                         duration_ms,
                         config.heartbeat.max_run_history,
                     );
-                    // Consolidate heartbeat output to memory for cross-session awareness.
-                    if config.memory.auto_save
-                        && output.chars().count() >= 50
-                        && let Some(ref mem) = heartbeat_memory
-                    {
-                        let key = format!("heartbeat_{}", uuid::Uuid::new_v4());
-                        let summary = if output.len() > 500 {
-                            // Find a valid UTF-8 char boundary at or before 500.
-                            let mut end = 500;
-                            while end > 0 && !output.is_char_boundary(end) {
-                                end -= 1;
-                            }
-                            &output[..end]
-                        } else {
-                            &output
-                        };
-                        // Store what the agent said, not the fact that a
-                        // heartbeat said it. See `heartbeat_memory_body`.
-                        let _ = mem
-                            .store(
-                                &key,
-                                heartbeat_memory_body(summary),
-                                zeroclaw_memory::MemoryCategory::Daily,
-                                None,
-                            )
-                            .await;
-                    }
-
-                    // An empty output means the agent produced nothing to say.
-                    // Delivering a synthesized "task completed" line here would
-                    // push the raw `task.text` — internal operator wording, and
-                    // on a user-facing channel a leak of the agent's own
-                    // scaffolding — to whoever the heartbeat targets. The
-                    // completion is already durably recorded by `record_run`
-                    // above, so silence loses no operator-visible information.
+                    // Consolidate heartbeat output to memory for cross-session
+                    // awareness — but only what the agent actually SAID.
+                    //
+                    // This used to run before the delivery decision below, so
+                    // output that was deliberately never delivered got stored
+                    // anyway. On a persona agent that is the whole failure: a
+                    // tick where the character decides not to write produces
+                    // deliberation ("no hay sesión activa con ella", "¿le
+                    // escribo?", "entendido, no voy a insistir"), and storing it
+                    // hands that back later as recalled memory — the character
+                    // reading its own stage directions as something it once
+                    // said. Same class as the `Heartbeat task '{}': {}` wrapper
+                    // removed in 3d937c692: the runtime teaching the model to
+                    // narrate its own machinery.
+                    //
+                    // Deciding first and storing only delivered output keeps the
+                    // memory a record of the conversation, not of the process.
                     let announcement = output;
                     // Skip delivery when the heartbeat agent signalled "nothing
                     // to report" via the quiet NO_REPLY sentinel. Without this
@@ -1712,6 +1694,37 @@ async fn run_heartbeat_worker(config: Config) -> Result<()> {
                             .with_attrs(::serde_json::json!({"task": task.text})),
                             "Heartbeat task returned NO_REPLY sentinel — skipping delivery"
                         );
+                    }
+
+                    // Now that the decision is made, persist only what the agent
+                    // actually said. Suppressed output is deliberation, not
+                    // speech, and must never come back as recalled memory.
+                    if !suppress_delivery
+                        && config.memory.auto_save
+                        && announcement.chars().count() >= 50
+                        && let Some(ref mem) = heartbeat_memory
+                    {
+                        let key = format!("heartbeat_{}", uuid::Uuid::new_v4());
+                        let summary = if announcement.len() > 500 {
+                            // Find a valid UTF-8 char boundary at or before 500.
+                            let mut end = 500;
+                            while end > 0 && !announcement.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            &announcement[..end]
+                        } else {
+                            &announcement
+                        };
+                        // Store what the agent said, not the fact that a
+                        // heartbeat said it. See `heartbeat_memory_body`.
+                        let _ = mem
+                            .store(
+                                &key,
+                                heartbeat_memory_body(summary),
+                                zeroclaw_memory::MemoryCategory::Daily,
+                                None,
+                            )
+                            .await;
                     }
                     if let Some((channel, target)) = &delivery
                         && !suppress_delivery
@@ -2160,7 +2173,8 @@ fn load_heartbeat_session_context(config: &Config) -> Option<String> {
     );
 
     let mut ctx = format!(
-        "[Recent conversation history — use this for context when composing your message] {silence_note}",
+        "{} — use this for context when composing your message] {silence_note}",
+        ::zeroclaw_memory::HEARTBEAT_HISTORY_OPEN,
     );
     for msg in &recent {
         let label = if msg.role == "user" { "User" } else { "You" };

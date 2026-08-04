@@ -1943,20 +1943,41 @@ fn heartbeat_session_key(
         !shorter.is_empty() && longer.len() == shorter.len() + 1 && longer.starts_with(shorter)
     }
 
-    let target_digits = digits_of(to);
-    if target_digits.is_empty() {
-        return None;
-    }
-
     let channel_prefix = format!("{channel}_");
+    let target_digits = digits_of(to);
+
+    // Two shapes of address reach this function, and treating every channel as
+    // if it used the phone shape is what previously made this return `None` for
+    // Telegram:
+    //
+    //   whatsapp_default_76188559093817_lid__525551234567   <- sender is a number
+    //   telegram_default_5550000042_SomeHandle            <- sender is a handle
+    //
+    // A phone address needs the fuzzy comparison below (device suffixes, the
+    // Mexican trunk `1`, `@server` parts). A chat id like `5550000042` appears
+    // verbatim as the `reply_target` *segment* of the key, and its sender
+    // segment holds a username with no digits at all — so the digit comparison
+    // could never match, and the heartbeat ran with no conversation in view.
+    //
+    // Matching a whole underscore-delimited segment (not a substring) is what
+    // keeps `555` from answering for `5550000042`.
+    let matches_key = |key: &str| -> bool {
+        if !key.starts_with(&channel_prefix) {
+            return false;
+        }
+        if !target_digits.is_empty() {
+            let key_digits = digits_of(key.rsplit('_').next().unwrap_or_default());
+            if !key_digits.is_empty() && same_number(&key_digits, &target_digits) {
+                return true;
+            }
+        }
+        key.split('_').any(|segment| segment == to)
+    };
+
     let mut candidates: Vec<(String, Option<chrono::DateTime<chrono::Utc>>)> = backend
         .list_sessions()
         .into_iter()
-        .filter(|key| key.starts_with(&channel_prefix))
-        .filter(|key| {
-            let key_digits = digits_of(key.rsplit('_').next().unwrap_or_default());
-            !key_digits.is_empty() && same_number(&key_digits, &target_digits)
-        })
+        .filter(|key| matches_key(key))
         .map(|key| {
             let last_activity = backend
                 .load_with_timestamps(&key)
@@ -2293,6 +2314,51 @@ mod tests {
                 "the agent's own text must pass through untouched"
             );
         }
+    }
+
+    #[test]
+    fn heartbeat_finds_a_telegram_session_addressed_by_chat_id() {
+        // Telegram session keys end in a *username*, not a number, and the
+        // chat id sits in the middle segment:
+        //
+        //   telegram_default_5550000042_SomeHandle
+        //
+        // The lookup used to derive digits from the last segment only, so a
+        // handle yielded no digits and nothing matched. The heartbeat then ran
+        // with an empty conversation and could only produce a contentless
+        // greeting — which is exactly what the persona channel emitted.
+        let tmp = TempDir::new().unwrap();
+        let backend = session_backend_with(
+            tmp.path(),
+            &[
+                ("telegram_default_5550000042_SomeHandle", "user", "hola"),
+                ("telegram_default_888888888_SomeoneElse", "user", "otro"),
+            ],
+        );
+
+        assert_eq!(
+            heartbeat_session_key(&backend, "telegram", "5550000042").as_deref(),
+            Some("telegram_default_5550000042_SomeHandle"),
+            "a chat-id target must find the session whose key carries that id"
+        );
+    }
+
+    #[test]
+    fn a_chat_id_never_matches_a_partial_segment() {
+        // Segment equality, not substring: `555` sharing a prefix with
+        // `5550000042` must not hand one person's conversation to another.
+        // A looser `key.contains(to)` would pass the test above and fail here.
+        let tmp = TempDir::new().unwrap();
+        let backend = session_backend_with(
+            tmp.path(),
+            &[("telegram_default_5550000042_SomeHandle", "user", "hola")],
+        );
+
+        assert_eq!(
+            heartbeat_session_key(&backend, "telegram", "555"),
+            None,
+            "a prefix of a chat id is a different chat"
+        );
     }
 
     #[test]

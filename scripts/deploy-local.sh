@@ -275,22 +275,38 @@ fi
 say "5/8  Verifying channels are present in the artifact"
 FAILED=0
 for symbol in "${REQUIRED_CHANNELS[@]}"; do
-  # A log/error literal emitted from inside the channel's own module. Present
-  # only when that module was actually built.
+  # A literal emitted from inside the channel's own module, present ONLY when
+  # that module was compiled.
+  #
+  # The direction matters and used to be backwards here. Six of these probes
+  # were `"<Name> channel requires the ..."` — a message that lives under
+  # `#[cfg(not(feature = ...))]`, so it exists precisely when the channel is
+  # MISSING. That inverts the gate twice over: it rejects a good artifact, and
+  # it would wave through one whose channel is dead. This is the exact failure
+  # the gate was written to prevent, so it can only use strings the working
+  # code path emits: an API host, an endpoint name, a wire verb.
   case "$symbol" in
     whatsapp_web) probe="found existing session, loading device" ;;
-    telegram)     probe="Telegram channel requires" ;;
-    discord)      probe="Discord channel requires" ;;
-    slack)        probe="Slack channel requires" ;;
-    matrix)       probe="Matrix channel requires" ;;
-    signal)       probe="Signal channel requires" ;;
-    irc)          probe="IRC channel requires" ;;
+    telegram)     probe="api.telegram.org" ;;
+    discord)      probe="discord.com/api" ;;
+    slack)        probe="conversations.list" ;;
+    matrix)       probe="/_matrix/client/v3/account/whoami" ;;
+    signal)       probe="signal-cli" ;;
+    irc)          probe="NICK " ;;
     email)        probe="IMAP login successful" ;;
     *)            probe="" ;;
   esac
 
   if [[ -z "$probe" ]]; then
     info "$symbol: no probe defined, skipping deep check"
+    continue
+  fi
+
+  # A probe that matches under `#[cfg(not(feature))]` would silently invert the
+  # gate, so refuse any probe phrased as the compile-time absence message.
+  if [[ "$probe" == *"channel requires"* ]]; then
+    bad "$symbol: probe \"$probe\" is the feature-missing message — it proves the channel is ABSENT"
+    FAILED=1
     continue
   fi
 
@@ -382,10 +398,39 @@ session_is_paired() {
   (( found_any )) && return 1 || return 0
 }
 
+# Whether the WhatsApp channel is actually enabled in the live config.
+#
+# The revocation guard below exists for one reason: a restart makes the daemon
+# reconnect to Meta, and repeated reconnections against a revoked session are
+# what get an account banned. That reasoning holds only while WhatsApp is
+# running. Once the channel is switched off — as it is after migrating to
+# another transport — a restart cannot touch Meta at all, and a stale
+# `session.db` left on disk would otherwise block every future deploy of an
+# unrelated channel forever. Leaving those files in place is correct (they are
+# the backup for re-pairing), so the guard has to read the config, not the
+# filesystem.
+whatsapp_channel_enabled() {
+  python3 - "$HOME/.zeroclaw/config.toml" <<'PY' 2>/dev/null
+import sys, tomllib
+try:
+    with open(sys.argv[1], "rb") as fh:
+        cfg = tomllib.load(fh)
+except Exception:
+    # Unreadable config: assume enabled, so an unparseable file cannot silently
+    # disable a safety guard.
+    sys.exit(0)
+wa = cfg.get("channels", {}).get("whatsapp", {})
+enabled = any(
+    isinstance(v, dict) and v.get("enabled") is True for v in wa.values()
+)
+sys.exit(0 if enabled else 1)
+PY
+}
+
 sudo install -m 755 "$BUILT" "$ZC_TARGET"
 ok "installed to $ZC_TARGET"
 
-if ! session_is_paired; then
+if whatsapp_channel_enabled && ! session_is_paired; then
   bad "session is revoked — installed, NOT restarting"
   info "every session on this host has an empty device.pn, which means the"
   info "server dropped the pairing. Restarting cannot reconnect and each"

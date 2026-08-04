@@ -912,7 +912,6 @@ fn channel_delivery_instructions(channel_name: &str) -> Option<&'static str> {
              - Use *italic* for emphasis (renders as <i>)\n\
              - Use `backticks` for inline code, commands, or technical terms\n\
              - Use triple backticks for code blocks\n\
-             - Use emoji naturally to add personality — but don't overdo it\n\
              - Be concise and direct. Skip filler phrases like 'Great question!' or 'Certainly!'\n\
              - Structure longer answers with bold headers, not raw markdown ## headers\n\
              - For media attachments use markers: [IMAGE:<path-or-url>], [DOCUMENT:<path-or-url>], [VIDEO:<path-or-url>], [AUDIO:<path-or-url>], or [VOICE:<path-or-url>]\n\
@@ -23552,6 +23551,42 @@ BTC is currently around $65,000 based on latest tool output."#
             "telegram media marker guidance should live in the system prompt"
         );
         assert!(!calls[0].iter().skip(1).any(|(role, _)| role == "system"));
+    }
+
+    #[test]
+    fn no_channel_block_prescribes_emoji_use() {
+        // A delivery-instructions block is concatenated AFTER the agent's own
+        // system prompt, so anything it prescribes about voice overrides the
+        // personality it was appended to. Telegram's block used to carry
+        // "Use emoji naturally to add personality" — the only channel of the
+        // seven that said anything about emoji, and a direct contradiction for
+        // any agent whose character sheet says otherwise. A persona instructed
+        // to write plainly emitted a signature emoji in 23 of 25 messages, and
+        // the instruction lost because a runtime directive outranks a document.
+        //
+        // These blocks exist to describe what the TRANSPORT can carry — markup
+        // that renders, markers that become attachments. Voice belongs to the
+        // agent. This test fails if any block starts prescribing it again.
+        for channel in [
+            "matrix",
+            "discord",
+            "whatsapp",
+            "whatsapp-web",
+            "lark",
+            "feishu",
+            "telegram",
+            "qq",
+            "wechat",
+        ] {
+            let Some(block) = channel_delivery_instructions(channel) else {
+                continue;
+            };
+            assert!(
+                !block.to_lowercase().contains("emoji"),
+                "{channel} delivery instructions must not prescribe emoji use — \
+                 that is the agent's voice, not the transport's contract"
+            );
+        }
     }
 
     #[test]

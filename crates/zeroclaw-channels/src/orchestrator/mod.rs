@@ -1050,9 +1050,15 @@ fn build_channel_system_prompt_for_message_with_signal(
 }
 
 fn current_date_section() -> String {
+    // Must stay byte-identical in shape to what `system_prompt.rs` writes: this
+    // function REPLACES that section on every turn, so a mismatch here silently
+    // strips whatever the producer added. The weekday is part of the contract —
+    // see the comment at its origin for why a model must not be asked to derive
+    // it from the date.
     let now = chrono::Local::now();
     format!(
-        "{CURRENT_DATE_HEADING}{} ({})",
+        "{CURRENT_DATE_HEADING}{}, {} ({})",
+        now.format("%A"),
         now.format("%Y-%m-%d"),
         now.format("%:z")
     )
@@ -1133,7 +1139,7 @@ fn build_channel_turn_context_preamble(
     };
 
     let mut preamble = format!(
-        "[turn-context] time={time} date={date} tz={tz} \
+        "[turn-context] time={time} weekday={weekday} date={date} tz={tz} \
          channel={channel} reply_target={reply_target} sender={sender} \
          message_id={message_id}. The sender field is the platform-specific \
          user ID of the person who sent this message. Use it to distinguish \
@@ -1143,6 +1149,12 @@ fn build_channel_turn_context_preamble(
          via cron_add for this conversation, use {delivery_hint} so the \
          message reaches the user.\n\n",
         time = now.format("%H:%M:%S"),
+        // Spelled out rather than left to inference. Deriving a weekday from a
+        // date is calendar arithmetic, and models get it wrong often enough to
+        // break character: one told a user the week was over on a Tuesday. The
+        // system prompt carries it too, but this is the recency slot — where a
+        // fact is actually attended to on a long conversation.
+        weekday = now.format("%A"),
         date = now.format("%Y-%m-%d"),
         tz = now.format("%Z"),
         channel = channel_name,
@@ -27989,13 +28001,19 @@ Done."#;
             .next()
             .and_then(|rest| rest.lines().next())
             .expect("current date section should have a date line");
-        assert_eq!(
-            &date_line[..10],
-            &chrono::Local::now().format("%Y-%m-%d").to_string()
-        );
+        // The weekday must lead the line: a model cannot reliably derive it
+        // from the date, and the refresher REPLACES the section the system
+        // prompt wrote — so if this function drops it, the model loses it on
+        // the very next turn.
+        let now = chrono::Local::now();
+        let (weekday, rest) = date_line
+            .split_once(", ")
+            .expect("date line should be '<weekday>, <date> (<offset>)'");
+        assert_eq!(weekday, now.format("%A").to_string());
+        assert_eq!(&rest[..10], &now.format("%Y-%m-%d").to_string());
         assert!(
-            date_line[10..].starts_with(" ("),
-            "date line should contain only date plus UTC offset: {date_line}"
+            rest[10..].starts_with(" ("),
+            "date line should be weekday plus date plus UTC offset: {date_line}"
         );
     }
 
@@ -28014,9 +28032,65 @@ Done."#;
             .nth(1)
             .and_then(|rest| rest.lines().next())
             .expect("current date section should have a date line");
+        let now = chrono::Local::now();
+        let (weekday, rest) = date_line
+            .split_once(", ")
+            .expect("date line should be '<weekday>, <date> (<offset>)'");
         assert_eq!(
-            &date_line[..10],
-            &chrono::Local::now().format("%Y-%m-%d").to_string()
+            weekday,
+            now.format("%A").to_string(),
+            "the model must be told the weekday, not asked to derive it"
+        );
+        assert_eq!(&rest[..10], &now.format("%Y-%m-%d").to_string());
+    }
+
+    /// Two functions write the `## Current Date` section: `system_prompt.rs`
+    /// builds it once at startup, and `current_date_section` REPLACES it on
+    /// every turn. Nothing in the type system ties their formats together, so a
+    /// field added to one and not the other is erased on the next turn without
+    /// any error. This test is that tie: it asserts the refresher preserves the
+    /// weekday when fed a section in the producer's own shape.
+    #[test]
+    fn the_date_refresher_preserves_the_weekday_the_producer_writes() {
+        let now = chrono::Local::now();
+        let produced = format!(
+            "Base.\n\n## Current Date\n\n{}, {} ({})\n\n## Runtime\n\nHost: old\n",
+            now.format("%A"),
+            now.format("%Y-%m-%d"),
+            now.format("%:z")
+        );
+
+        let refreshed = build_channel_system_prompt(&produced, "telegram", None);
+
+        let date_line = refreshed
+            .split("## Current Date\n\n")
+            .nth(1)
+            .and_then(|rest| rest.lines().next())
+            .expect("refreshed prompt must still have a date line");
+        assert!(
+            date_line.starts_with(&now.format("%A").to_string()),
+            "the refresher dropped the weekday the producer wrote: {date_line}"
+        );
+    }
+
+    /// The turn preamble sits in the recency slot, which is where a fact is
+    /// actually attended to on a long conversation. The weekday has to be there
+    /// too, not only in the cached system prompt.
+    #[test]
+    fn turn_preamble_states_the_weekday() {
+        let preamble = build_channel_turn_context_preamble(
+            &zeroclaw_api::channel::ChannelMessage {
+                channel: "telegram".into(),
+                reply_target: "555".into(),
+                sender: "555".into(),
+                id: "42".into(),
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(
+            preamble.contains(&format!("weekday={}", chrono::Local::now().format("%A"))),
+            "the turn preamble must state the weekday: {preamble}"
         );
     }
 

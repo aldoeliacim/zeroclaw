@@ -368,10 +368,17 @@ pub fn build_system_prompt_with_mode_and_autonomy(
     }
 
     // ── 6. Date ─────────────────────────────────────────────────
+    // The weekday is spelled out because a model cannot reliably derive it
+    // from a date. Given only "2026-08-04" it has to do calendar arithmetic in
+    // its head, and it gets it wrong often enough to matter: a persona agent
+    // told a user "the week is over" on a Tuesday. Any human reading a clock
+    // knows the day of the week without thinking; the runtime knows it for
+    // free. Anything the runtime can compute must not be left to inference.
     let now = chrono::Local::now();
     let _ = writeln!(
         prompt,
-        "## Current Date\n\n{} ({})\n",
+        "## Current Date\n\n{}, {} ({})\n",
+        now.format("%A"),
         now.format("%Y-%m-%d"),
         now.format("%:z")
     );

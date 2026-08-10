@@ -7,7 +7,24 @@ use crate::security::AutonomyLevel;
 use crate::skills::Skill;
 
 /// Maximum characters per injected workspace file (matches `OpenClaw` default).
-pub const BOOTSTRAP_MAX_CHARS: usize = 20_000;
+///
+/// Raised from 20,000 on 2026-08-10 after a silent-truncation incident. A
+/// roleplay agent's `SOUL.md` had grown to 33,717 chars, so every behavioural
+/// rule in the second half of that file was cut before the model ever saw it.
+/// Nothing errored and nothing was logged: the agent simply stopped obeying
+/// rules it was never shown, and the symptom ("the model ignores the
+/// instruction") points at the model rather than at the loader.
+///
+/// This is the constant that governs agents using the OpenClaw identity
+/// format — i.e. the default path through `load_openclaw_bootstrap_files`.
+/// `personality::MAX_FILE_CHARS` is a SEPARATE cap on a SEPARATE loader; both
+/// had to be raised, and raising only one leaves the live path truncating
+/// while the tests pass.
+///
+/// 20,000 was arbitrary and predates million-token context windows: eight
+/// files at the new ceiling is ~18k tokens, a rounding error against a
+/// 1M-token window and still a real bound against a runaway file.
+pub const BOOTSTRAP_MAX_CHARS: usize = 64_000;
 pub const NO_TOOLS_TASK_FRAMING: &str = "No tools are available for this turn";
 pub const NATIVE_TOOLS_TASK_FRAMING: &str = "Use tools when the request requires action";
 
@@ -474,6 +491,25 @@ fn inject_workspace_file(
                     prompt,
                     "\n\n[... truncated at {max_chars} chars — use `read` for full file]\n"
                 );
+                // The notice above is rendered INSIDE the prompt, where the
+                // model sees it and the operator never does. That is exactly
+                // how a personality file lost half its rules for hours on
+                // 2026-08-10 while every log stayed clean and the blame landed
+                // on the model. Emit it where a human is actually looking.
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Load)
+                        .with_category(::zeroclaw_log::EventCategory::Agent)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "file": filename,
+                            "path": path.display().to_string(),
+                            "limit_chars": max_chars,
+                            "actual_chars": trimmed.chars().count(),
+                            "dropped_chars": trimmed.chars().count() - max_chars,
+                        })),
+                    "Workspace file TRUNCATED — rules past the cut are invisible to the model"
+                );
             } else {
                 prompt.push_str(trimmed);
                 prompt.push_str("\n\n");
@@ -490,6 +526,77 @@ fn inject_workspace_file(
 mod tests {
     use super::*;
     use zeroclaw_config::schema::SkillsPromptInjectionMode;
+
+    /// The two workspace-file caps must stay in lockstep.
+    ///
+    /// There are two independent loaders — `load_openclaw_bootstrap_files`
+    /// here (governed by `BOOTSTRAP_MAX_CHARS`) and `personality::
+    /// load_personality_files` (governed by `personality::MAX_FILE_CHARS`) —
+    /// and which one runs depends on the agent's `identity.format`. On
+    /// 2026-08-10 only the personality cap was raised while the live agent ran
+    /// through THIS one, so the unit tests went green while production kept
+    /// truncating exactly as before. The fix looked verified and wasn't.
+    ///
+    /// Anyone raising one constant without the other fails here.
+    #[test]
+    fn both_workspace_file_caps_agree() {
+        assert_eq!(
+            BOOTSTRAP_MAX_CHARS,
+            crate::agent::personality::MAX_FILE_CHARS,
+            "BOOTSTRAP_MAX_CHARS ({}) and personality::MAX_FILE_CHARS ({}) both cap workspace \
+             files, on two loaders selected by identity.format. Raising one alone leaves the \
+             other silently truncating on the path that actually ships.",
+            BOOTSTRAP_MAX_CHARS,
+            crate::agent::personality::MAX_FILE_CHARS,
+        );
+    }
+
+    /// Truncation must reach the operator, not only the model.
+    #[test]
+    fn truncating_a_workspace_file_warns_the_operator() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        let workspace = tempfile::TempDir::new().expect("tempdir");
+        let over_by = 321usize;
+        let cap = 1_000usize;
+        std::fs::write(workspace.path().join("SOUL.md"), "s".repeat(cap + over_by))
+            .expect("write SOUL.md");
+
+        let mut prompt = String::new();
+        inject_workspace_file(&mut prompt, workspace.path(), "SOUL.md", cap);
+
+        assert!(
+            prompt.contains("[... truncated at"),
+            "sanity: the file must actually have been truncated"
+        );
+
+        let mut found = None;
+        while let Ok(value) = rx.try_recv() {
+            if value
+                .get("message")
+                .and_then(|v| v.as_str())
+                .is_some_and(|m| m.contains("TRUNCATED"))
+            {
+                found = Some(value);
+                break;
+            }
+        }
+
+        let value = found.expect(
+            "truncating a workspace file must emit an operator-visible WARN; the in-prompt \
+             notice is seen only by the model, which is how this failure stayed invisible",
+        );
+        assert_eq!(value["attributes"]["file"], "SOUL.md", "got: {value}");
+        assert_eq!(
+            value["attributes"]["dropped_chars"], over_by,
+            "the warning must report how much was lost, got: {value}"
+        );
+        assert_eq!(value["severity_text"], "WARN", "got: {value}");
+    }
 
     fn build_with_autonomy(tools: &[(&str, &str)], level: AutonomyLevel) -> String {
         let workspace = tempfile::TempDir::new().expect("tempdir");

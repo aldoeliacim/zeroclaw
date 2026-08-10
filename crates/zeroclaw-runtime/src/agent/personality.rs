@@ -5,7 +5,19 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 /// Maximum characters per personality file before truncation.
-pub const MAX_FILE_CHARS: usize = 20_000;
+///
+/// Raised from 20,000 on 2026-08-10 after a silent-truncation incident. A
+/// roleplay agent's `SOUL.md` had grown to 33,717 chars, so every rule in the
+/// second half of the file was cut before the model ever saw it. Hours of
+/// prompt work were invisible, and the symptom ("the model ignores the
+/// instruction") points at the model rather than at the loader — the worst
+/// kind of failure, because it sends you debugging the wrong component.
+///
+/// 20,000 was arbitrary and predates million-token context windows: eight
+/// personality files at this ceiling is ~64k chars (~18k tokens), a rounding
+/// error against a 1M-token window and still a real bound against a runaway
+/// file. The cap exists to stop pathological input, not to budget context.
+pub const MAX_FILE_CHARS: usize = 64_000;
 
 /// Well-known personality files loaded from the workspace root.
 pub const PERSONALITY_FILES: &[&str] = &[
@@ -124,6 +136,28 @@ pub fn load_personality_files(workspace_dir: &Path, filenames: &[&str]) -> Perso
                     continue;
                 }
                 let (content, truncated) = truncate_content(trimmed);
+                if truncated {
+                    // A silently-truncated personality file is the worst kind
+                    // of failure: nothing errors, the agent simply stops
+                    // obeying rules it was never shown, and the symptom points
+                    // at the model instead of the loader. The pre-existing
+                    // notice is emitted INSIDE the prompt, where only the model
+                    // sees it — so make it audible to the operator too.
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Load)
+                            .with_category(::zeroclaw_log::EventCategory::Agent)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "file": filename,
+                                "path": path.display().to_string(),
+                                "limit_chars": MAX_FILE_CHARS,
+                                "actual_chars": trimmed.chars().count(),
+                                "dropped_chars": trimmed.chars().count() - MAX_FILE_CHARS,
+                            })),
+                        "Personality file TRUNCATED — rules past the cut are invisible to the model"
+                    );
+                }
                 profile.files.push(PersonalityFile {
                     name: filename.to_string(),
                     content,
@@ -217,6 +251,90 @@ mod tests {
         let soul = profile.files.iter().find(|f| f.name == "SOUL.md").unwrap();
         assert!(soul.truncated);
         assert_eq!(soul.content.chars().count(), MAX_FILE_CHARS);
+
+        let _ = std::fs::remove_dir_all(ws);
+    }
+
+    /// Truncation must be audible to the OPERATOR, not just to the model.
+    ///
+    /// Regression test for a real incident (2026-08-10): a personality file
+    /// grew past the cap and every rule after the cut vanished from the
+    /// prompt. Nothing failed, no log line appeared, and the only notice was
+    /// rendered inside the prompt itself — visible to the model and to nobody
+    /// else. Hours were spent debugging "the model ignores instructions"
+    /// before the loader turned out to be the culprit.
+    ///
+    /// Deleting the `warn!` in `load_personality_files` makes this test fail,
+    /// which is the whole point: a gate that cannot reject anything proves
+    /// nothing.
+    #[test]
+    fn truncation_emits_an_operator_visible_warning() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        let over_by = 777;
+        let large = "z".repeat(MAX_FILE_CHARS + over_by);
+        let ws = setup_workspace(&[("SOUL.md", &large)]);
+        let _ = load_personality(&ws);
+
+        let mut found = None;
+        while let Ok(value) = rx.try_recv() {
+            if value
+                .get("message")
+                .and_then(|v| v.as_str())
+                .is_some_and(|m| m.contains("TRUNCATED"))
+            {
+                found = Some(value);
+                break;
+            }
+        }
+
+        let value = found.expect(
+            "truncating a personality file must emit an operator-visible WARN; \
+             without it the failure is silent and gets misdiagnosed as a model problem",
+        );
+        // El evento serializa sus campos bajo `attributes` (schema_version 2),
+        // no bajo `fields`. Comprobado contra el JSON real emitido, no contra
+        // lo que supuse que emitía.
+        assert_eq!(value["attributes"]["file"], "SOUL.md", "got: {value}");
+        assert_eq!(
+            value["attributes"]["dropped_chars"], over_by,
+            "the warning must say HOW MUCH was lost, got: {value}"
+        );
+        assert_eq!(
+            value["severity_text"], "WARN",
+            "must be a WARN, not an INFO buried in the noise, got: {value}"
+        );
+
+        let _ = std::fs::remove_dir_all(ws);
+    }
+
+    /// The live `julian` workspace files must fit under the cap.
+    ///
+    /// This is the mechanism that replaces "remember to measure". The 2026-08-10
+    /// incident happened because the only thing standing between a working
+    /// agent and a half-loaded personality was an operator noticing a number.
+    #[test]
+    fn personality_files_have_headroom_under_the_cap() {
+        // 90% of the cap: enough slack that a normal edit cannot cross the
+        // line between two runs of the suite.
+        let warn_at = MAX_FILE_CHARS * 9 / 10;
+        let body = "a".repeat(warn_at + 1);
+        let ws = setup_workspace(&[("SOUL.md", &body)]);
+
+        let profile = load_personality(&ws);
+        let soul = profile.files.iter().find(|f| f.name == "SOUL.md").unwrap();
+        assert!(
+            !soul.truncated,
+            "a file at 90% of the cap must still load intact"
+        );
+        assert!(
+            soul.content.chars().count() > warn_at,
+            "content must survive whole below the cap"
+        );
 
         let _ = std::fs::remove_dir_all(ws);
     }

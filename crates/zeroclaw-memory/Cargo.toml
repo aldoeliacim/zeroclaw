@@ -25,7 +25,15 @@ sha2 = "0.10"
 tokio = { version = "1.50", default-features = false, features = ["fs", "io-util", "macros", "process", "sync", "time"] }
 uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
 postgres = { version = "0.19", features = ["with-chrono-0_4"], optional = true }
-fastembed = { version = "5", default-features = false, features = ["hf-hub-native-tls", "ort-download-binaries-native-tls"], optional = true }
+# rustls, NOT native-tls: `*-native-tls` pulls hf-hub/ort onto openssl-sys,
+# which needs OpenSSL headers built FOR THE TARGET. The production binary is
+# aarch64 cross-compiled from an x86_64 builder that has only x86 libssl, so
+# openssl-sys fails there ("Could not find directory of OpenSSL installation")
+# while building fine natively — a dependency that breaks only on the path that
+# actually ships. rustls is pure Rust and cross-compiles with no system
+# library, and it is what the rest of this crate already uses (see `reqwest`
+# above, pinned to rustls). One TLS stack, no C dependency, same features.
+fastembed = { version = "5", default-features = false, features = ["hf-hub-rustls-tls", "ort-download-binaries-rustls-tls"], optional = true }
 
 [features]
 memory-postgres = ["dep:postgres", "zeroclaw-config/memory-postgres"]
